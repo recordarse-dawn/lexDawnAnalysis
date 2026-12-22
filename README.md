@@ -1,6 +1,6 @@
 # lexDawnAnalysis
 
-基于 C 语言的简单编译器。已实现词法、语法和基础语义分析。中间代码生成待实现。
+用 C 编写的简单编译器，将 C 语言子集经过词法分析、语法分析和基础语义检查，转换成四元式中间代码。
 
 ## 在 VS Code 的 PowerShell 终端运行
 
@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force build | Out-Null
 gcc -std=c11 -Wall -Wextra -Wpedantic src/lexical_analysis.c -o build/lexical_analysis.exe
 gcc -std=c11 -Wall -Wextra -Wpedantic src/syntax_analysis.c -o build/syntax_analysis.exe
 gcc -std=c11 -Wall -Wextra -Wpedantic src/semantic_analysis.c -o build/semantic_analysis.exe
+gcc -std=c11 -Wall -Wextra -Wpedantic src/intermediate_code.c -o build/intermediate_code.exe
 ```
 
 在 build 中分步演示，生成的 output.txt 保存在该目录。每一步成功后再执行下一步。
@@ -20,10 +21,43 @@ Set-Location build
 .\lexical_analysis.exe ..\examples\scopes.c
 .\syntax_analysis.exe --ast
 .\semantic_analysis.exe --symbols
+.\intermediate_code.exe
 Set-Location ..
 ```
 
-从项目根目录、`src` 或 `build` 启动时，三个阶段默认共用 `build/output.txt`。修改源程序后先重新运行词法分析。也可在语法或语义命令末尾指定 Token 文件路径。不加展示选项时只报告检查结果。每个程序遇到首个错误就退出，返回非零状态。
+从项目根目录、`src` 或 `build` 启动时，四个阶段默认共用 `build/output.txt`。修改源程序后先重新运行词法分析。语法、语义和中间代码生成程序都可在命令末尾指定 Token 文件路径。每个程序遇到首个错误就退出，返回非零状态。
+
+## 第四步生成的四元式
+
+`src/intermediate_code.c` 读入 Token，调用 `parser.h` 构建 AST，再调用 `semantic.h` 检查类型和绑定变量。检查成功后遍历 AST，将四元式打印到终端并写入 `build/quadruples.txt`。只看最终结果时，在项目根目录运行以下命令。
+
+```powershell
+.\build\lexical_analysis.exe examples\scopes.c
+if ($LASTEXITCODE -eq 0) { .\build\intermediate_code.exe }
+```
+
+检查失败时不会用新结果覆盖旧文件。演示时以本次退出码为准。不要把上次的输出当成本次编译结果。
+
+四元式格式为 `(op, arg1, arg2, result)`，空字段记为 `_`。以 scopes.c 第 18 行 `a = b + 3 * a;` 为例，生成器先访问运算符的孩子，再为运算结果分配临时变量。
+
+```text
+(*, 3, a#4, %t7)
+(+, b#5, %t7, %t8)
+(=, %t8, _, a#4)
+```
+
+`a#4` 中的 4 对应符号表 ID。即使出现同名局部变量，引用也能找到正确的声明。`%t` 表示临时变量，`%L` 表示跳转标签。每次调用函数都使用独立的局部变量和临时变量空间。
+
+| 操作 | 约定 |
+|---|---|
+| func / end | 函数开始和结束，函数名在结果字段，func 的第一参数是返回类型 |
+| param / var | 声明形参或局部变量，第一参数为类型，结果为带编号的名字 |
+| = / cast | 赋值或数值转换，cast 的第二参数为目标类型 |
+| 算术、比较、neg、! | 操作数在前，结果写入临时变量，比较产生 0 或 1 |
+| jz / jnz / jmp / label | 按零、非零、无条件跳转或定义标签，目标在结果字段 |
+| arg / call / ret | 实参从左到右压入。call 取出最后 N 个实参并返回到临时变量。ret 的第一参数为返回值 |
+
+if/else 在条件为假时跳过真分支。while 每轮回到条件之前重新求值。逻辑与、或的跳转放在右侧指令之前，保证短路。main 末尾可隐式返回 0，其他函数请显式返回值。
 
 ## 演示与答辩
 
@@ -60,7 +94,7 @@ Then: Assign a  [18:9]
 
 ## 语法规则
 
-`src/parser.h` 由语法和语义两个程序共享。两个程序分别读入 Token 并构建 AST。以下简化文法中，方括号表示可选，花括号表示零次或多次，带引号的是终结符。
+`src/parser.h` 由语法和语义和中间代码生成程序共享。三个程序分别读入 Token 并构建 AST。以下简化文法中，方括号表示可选，花括号表示零次或多次，带引号的是终结符。
 
 ```text
 Program     = Function { Function }
@@ -92,6 +126,6 @@ Name 为普通标识符或保留入口名 main，程序必须包含且只能包�
 
 ## 回归测试
 
-安装 Python 3.10+ 并将 gcc 加入 PATH，在项目根目录运行 `python tests/test_frontend.py`。脚本在临时目录编译，验证三个阶段的退出码、行列号、AST 结构、作用域和文件路径。
+安装 Python 3.10+ 并将 gcc 加入 PATH，在项目根目录运行 `python tests/test_frontend.py`。脚本在临时目录编译，验证四个阶段的退出码、行列号、AST 结构、作用域和文件路径。`tests/check_ir.py` 是测试用的小型四元式解释器，核对递归、循环、短路、嵌套传参等示例的输出与返回值。它只覆盖测试所用操作和格式，不模拟机器字长溢出或完整 C 标准库。
 
-AI 辅助工作包括词法与语法重构、语义分析、源码定位、展示功能和测试。两人各自完成的设计、修改和验证请按实际工作记录填写。
+AI 辅助工作包括词法与语法重构、语义分析、源码定位、展示功能、四元式生成和测试。两人各自完成的设计、修改和验证请按实际工作记录填写。

@@ -2,3 +2,4 @@
 *.exe
 output.txt
 __pycache__/
+quadruples.txt

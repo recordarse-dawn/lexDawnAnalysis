@@ -1,4 +1,5 @@
 """Run all stages in an isolated directory, preserving the user's output.txt."""
+from check_ir import execute_ir
 from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
@@ -38,7 +39,7 @@ cases = [
 
 with TemporaryDirectory() as tmp:
     work = Path(tmp)
-    for stage in stages:
+    for stage in stages + ["intermediate_code"]:
         run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
              str(root / "src" / (stage + ".c")), "-o", stage + ".exe"], cwd=work, check=True)
     for expected, code in cases:
@@ -53,6 +54,10 @@ with TemporaryDirectory() as tmp:
                     run_bad = run([work / "syntax_analysis.exe"], cwd=work, capture_output=True)
                     assert run_bad.returncode == 1
                 break
+        ir = run([work / "intermediate_code.exe"], cwd=work, capture_output=True, timeout=5)
+        assert ir.returncode == int(expected != 0), (code, ir.stderr)
+        if expected:
+            assert not ir.stdout and "本次未成功生成" in ir.stderr.decode("utf8"), code
     print(f"{len(cases)} cases passed")
 
     # VS Code runs from src, while the terminal may start in the project root.
@@ -114,3 +119,26 @@ with TemporaryDirectory() as tmp:
     (work / "short.txt").write_text("\n".join(records[:-1]), encoding="utf8")
     assert "缺少 EOF" in execute(stages[1], "short.txt", status=1)
     print("Legacy and truncated Token files passed")
+
+    fibonacci = "".join(f"fibonacci({i:2d}) = {v}\n" for i, v in
+                        enumerate([1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]))
+    programs = [
+        (cases[0][1], 29, "hello"),
+        (cases[1][1], 0, fibonacci),
+        (cases[2][1], 20, "x"),
+        ('int main(){int a=0&&printf("no");int b=1||printf("no");'
+         'return a+b+(1&&5)+(0||7);}', 3, ""),
+        ('int main(){int i=0,s=0;while(i<5){if(i%2)s=s+i;else s=s-1;i=i+1;}return s;}', 1, ""),
+        ('int main(){return add(3,add(z(),4));} int z(){return 2;}'
+         'int add(int a,int b){return a+b;}', 9, ""),
+        ('double half(double x){return x/2;} int main(){int a=half(7);return -a+10;}', 7, ""),
+        ('int main(){int t1=9;printf("a, b (%d)",t1);}', 0, "a, b (9)"),
+        ('int main(){int a=5;{int a=10;a=a+1;}return a;}', 5, ""),
+        ('int main(){return -7/2 + -7%2;}', -4, ""),
+    ]
+    for code, result, printed in programs:
+        tokenize(code)
+        run([work / "intermediate_code.exe"], cwd=src, check=True, capture_output=True)
+        actual = execute_ir(work / "build/quadruples.txt")
+        assert actual == (result, printed), (code, actual)
+    print(f"{len(programs)} IR execution checks passed")

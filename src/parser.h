@@ -42,6 +42,7 @@ typedef enum {
 
 typedef struct Ast {
     Kind kind;
+    int symbol_id;  /* 声明的唯一编号，供符号表和四元式共同使用 */
     Token *token;
     int type;  /* 声明类型或语义分析推导的类型 */
     struct Ast *left, *right, *otherwise, *next;
