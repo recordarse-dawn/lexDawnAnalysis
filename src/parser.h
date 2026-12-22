@@ -6,34 +6,34 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include "token.h"
 
-/* 和词法分析器的 key 对齐。64 号分隔符还需比较具体词素。 */
-enum {
-    TK_MAIN=1, TK_IF=2, TK_WHILE=4, TK_INT=8, TK_DOUBLE=9, TK_ELSE=12,
-    TK_CHAR=17, TK_RETURN=18, TK_FLOAT=20, TK_ID=39, TK_NUM=40,
-    TK_ADD=41, TK_SUB=42, TK_MUL=43, TK_DIV=44, TK_ASSIGN=47,
-    TK_NE=48, TK_LE=49, TK_LT=51, TK_GE=52, TK_GT=54, TK_OR=55,
-    TK_EQ=57, TK_AND=58, TK_MOD=61, TK_SEP=64, TK_STR=66, TK_NOT=67
-};
-typedef struct { int key; char text[128]; unsigned line; } Token;
-static Token ts[20000];
-static size_t n, pos, depth;
+static Token tokens[MAX_TOKENS];
+static Token end_token;
+static size_t token_count, pos, depth;
 
+static Token *current(void)
+{
+    if (pos >= token_count) return NULL;
+    return &tokens[pos];
+}
 
-static Token *cur(void) { return pos < n ? &ts[pos] : NULL; }
-static int is(int key) { return cur() && cur()->key == key; }
+static int is_token(int key)
+{
+    return current() && current()->key == key;
+}
+
 static int take(int key)
 {
-    if (!is(key)) return 0;
-    ++pos;
+    if (!is_token(key)) return 0;
+    pos++;
     return 1;
 }
 
-static int sep(char c)
+static int is_separator(char c)
 {
-    return is(TK_SEP) && cur()->text[0] == c && !cur()->text[1];
+    return is_token(TK_SEP) && current()->text[0] == c && !current()->text[1];
 }
-
 
 typedef enum {
     FUNCTION, BLOCK, DECL, ASSIGN, CALL, BRANCH, LOOP, RET, EMPTY,
@@ -49,14 +49,36 @@ typedef struct Ast {
 } Ast;
 
 /* 每个节点使用一个不同的起始词或运算符，节点数不会超过 Token 数。 */
-static Ast nodes[20000];
+static Ast nodes[MAX_TOKENS];
 static size_t used;
+
+static const char *type_name(int type)
+{
+    switch (type) {
+    case TK_INT: return "int";
+    case TK_CHAR: return "char";
+    case TK_FLOAT: return "float";
+    case TK_DOUBLE: return "double";
+    default: return "?";
+    }
+}
+
+static void print_location(FILE *out, Token *t)
+{
+    if (t->column)
+        fprintf(out, "第 %u 行，第 %u 列", t->line, t->column);
+    else
+        fprintf(out, "Token 文件第 %u 行", t->line);
+}
 
 static void error_at(const char *want)
 {
-    fprintf(stderr, "语法错误（Token 文件第 %u 行）：期待%s，实际为 %s\n",
-            cur() ? cur()->line : (unsigned)n + 1,
-            want, cur() ? cur()->text : "文件结束");
+    fprintf(stderr, "语法错误（");
+    print_location(stderr, current() ? current() : &end_token);
+    if (is_token(TK_FOR) || is_token(TK_BREAK) || is_token(TK_CONTINUE) || is_token(TK_INC) || is_token(TK_DEC))
+        fprintf(stderr, "）：当前 C 子集不支持 %s\n", current()->text);
+    else
+        fprintf(stderr, "）：期待%s，实际为 %s\n", want, current() ? current()->text : "文件结束");
     exit(EXIT_FAILURE);
 }
 
@@ -64,7 +86,7 @@ static Ast *node(Kind kind)
 {
     Ast *a = &nodes[used++];
     a->kind = kind;
-    a->token = &ts[pos++];
+    a->token = &tokens[pos++];
     return a;
 }
 
@@ -72,8 +94,8 @@ static void expect(char c)
 {
     char wanted[] = "'?'";
     wanted[1] = c;
-    if (!sep(c)) error_at(wanted);
-    ++pos;
+    if (!is_separator(c)) error_at(wanted);
+    pos++;
 }
 
 static void enter(void)
@@ -81,82 +103,144 @@ static void enter(void)
     if (++depth > 256) error_at("较浅的嵌套（上限 256 层）");
 }
 
-static Ast *expr(int min_priority);
+/* 函数、参数和语句都按出现顺序串成单链表。 */
+typedef struct {
+    Ast *first;
+    Ast *last;
+} AstList;
+
+static void append(AstList *list, Ast *item)
+{
+    if (list->last) list->last->next = item;
+    else list->first = item;
+    list->last = item;
+}
+
+static Ast *expr(void);
 static Ast *stmt(void);
 
 static Ast *identifier(void)
 {
     Ast *a = node(VARIABLE);
-    if (!sep('(')) return a;
-    ++pos;
+    if (!is_separator('(')) return a;
+    pos++;
+    enter();
     a->kind = CALL;
-    Ast **arg = &a->left;
-    if (!sep(')')) {
+    AstList args = {0};
+    if (!is_separator(')')) {
         for (;;) {
-            *arg = expr(1);
-            arg = &(*arg)->next;
-            if (!sep(',')) break;
-            ++pos;
+            append(&args, expr());
+            if (!is_separator(',')) break;
+            pos++;
         }
     }
     expect(')');
+    depth--;
+    a->left = args.first;
     return a;
 }
 
 static Ast *factor(void)
 {
-    if (is(TK_NOT) || is(TK_ADD) || is(TK_SUB)) {
+    if (is_token(TK_NOT) || is_token(TK_ADD) || is_token(TK_SUB)) {
         Ast *a = node(UNARY);
-        a->left = expr(7);
+        enter();
+        a->left = factor();
+        depth--;
         return a;
     }
-    if (is(TK_ID)) return identifier();
-    if (is(TK_NUM) || is(TK_STR)) return node(LITERAL);
-    if (!sep('(')) error_at("标识符、常量或括号表达式");
-    ++pos;
-    Ast *a = expr(1);
+    if (is_token(TK_ID)) return identifier();
+    if (is_token(TK_NUM) || is_token(TK_STR)) return node(LITERAL);
+    if (!is_separator('(')) error_at("标识符、常量或括号表达式");
+    pos++;
+    enter();
+    Ast *a = expr();
+    depth--;
     expect(')');
     return a;
 }
 
-static int priority(void)
+/* 每一层先读一个更高优先级的表达式，再从左到右合并同级运算。 */
+static Ast *term(void)
 {
-    if (!cur()) return 0;
-    switch (cur()->key) {
-    case TK_OR: return 1;
-    case TK_AND: return 2;
-    case TK_EQ: case TK_NE: return 3;
-    case TK_LT: case TK_LE: case TK_GT: case TK_GE: return 4;
-    case TK_ADD: case TK_SUB: return 5;
-    case TK_MUL: case TK_DIV: case TK_MOD: return 6;
-    default: return 0;
+    Ast *left = factor();
+    while (is_token(TK_MUL) || is_token(TK_DIV) || is_token(TK_MOD)) {
+        Ast *op = node(BINARY);
+        op->left = left;
+        op->right = factor();
+        left = op;
     }
+    return left;
 }
 
-/* 右侧只吸收更高优先级的运算，保证同级二元运算左结合。 */
-static Ast *expr(int min_priority)
+static Ast *sum(void)
 {
-    enter();
-    Ast *a = factor();
-    int p;
-    while ((p = priority()) >= min_priority) {
+    Ast *left = term();
+    while (is_token(TK_ADD) || is_token(TK_SUB)) {
         Ast *op = node(BINARY);
-        op->left = a;
-        op->right = expr(p + 1);
-        a = op;
+        op->left = left;
+        op->right = term();
+        left = op;
     }
-    --depth;
-    return a;
+    return left;
+}
+
+static Ast *relation(void)
+{
+    Ast *left = sum();
+    while (is_token(TK_LT) || is_token(TK_LE) || is_token(TK_GT) || is_token(TK_GE)) {
+        Ast *op = node(BINARY);
+        op->left = left;
+        op->right = sum();
+        left = op;
+    }
+    return left;
+}
+
+static Ast *equality(void)
+{
+    Ast *left = relation();
+    while (is_token(TK_EQ) || is_token(TK_NE)) {
+        Ast *op = node(BINARY);
+        op->left = left;
+        op->right = relation();
+        left = op;
+    }
+    return left;
+}
+
+static Ast *logical_and(void)
+{
+    Ast *left = equality();
+    while (is_token(TK_AND)) {
+        Ast *op = node(BINARY);
+        op->left = left;
+        op->right = equality();
+        left = op;
+    }
+    return left;
+}
+
+static Ast *expr(void)
+{
+    Ast *left = logical_and();
+    while (is_token(TK_OR)) {
+        Ast *op = node(BINARY);
+        op->left = left;
+        op->right = logical_and();
+        left = op;
+    }
+    return left;
 }
 
 static int is_type(void)
 {
-    return is(TK_INT) || is(TK_CHAR) || is(TK_FLOAT) || is(TK_DOUBLE);
+    return is_token(TK_INT) || is_token(TK_CHAR) || is_token(TK_FLOAT) || is_token(TK_DOUBLE);
 }
 
 static Ast *declaration(int type)
 {
-    if (!is(TK_ID)) error_at("变量名");
+    if (!is_token(TK_ID)) error_at("变量名");
     Ast *a = node(DECL);
     a->type = type;
     return a;
@@ -164,26 +248,26 @@ static Ast *declaration(int type)
 
 static Ast *block(void)
 {
-    if (!sep('{')) error_at("'{'");
+    if (!is_separator('{')) error_at("'{'");
     Ast *b = node(BLOCK);
-    Ast **tail = &b->left;
-    while (cur() && !sep('}')) {
+    AstList statements = {0};
+    while (current() && !is_separator('}')) {
         if (is_type()) {
-            int type = ts[pos++].key;
+            int type = tokens[pos++].key;
             for (;;) {
-                *tail = declaration(type);
-                if (take(TK_ASSIGN)) (*tail)->left = expr(1);
-                tail = &(*tail)->next;
-                if (!sep(',')) break;
-                ++pos;
+                Ast *var = declaration(type);
+                if (take(TK_ASSIGN)) var->left = expr();
+                append(&statements, var);
+                if (!is_separator(',')) break;
+                pos++;
             }
             expect(';');
         } else {
-            *tail = stmt();
-            tail = &(*tail)->next;
+            append(&statements, stmt());
         }
     }
     expect('}');
+    b->left = statements.first;
     return b;
 }
 
@@ -191,29 +275,29 @@ static Ast *stmt(void)
 {
     enter();
     Ast *a = NULL;
-    if (sep('{')) a = block();
-    else if (sep(';')) a = node(EMPTY);
-    else if (is(TK_IF) || is(TK_WHILE)) {
-        a = node(is(TK_IF) ? BRANCH : LOOP);
+    if (is_separator('{')) a = block();
+    else if (is_separator(';')) a = node(EMPTY);
+    else if (is_token(TK_IF) || is_token(TK_WHILE)) {
+        a = node(is_token(TK_IF) ? BRANCH : LOOP);
         expect('(');
-        a->left = expr(1);
+        a->left = expr();
         expect(')');
         a->right = stmt();
         if (a->kind == BRANCH && take(TK_ELSE)) a->otherwise = stmt();
-    } else if (is(TK_RETURN)) {
+    } else if (is_token(TK_RETURN)) {
         a = node(RET);
-        if (!sep(';')) a->left = expr(1);
+        if (!is_separator(';')) a->left = expr();
         expect(';');
-    } else if (is(TK_ID)) {
+    } else if (is_token(TK_ID)) {
         a = identifier();
         if (a->kind != CALL) {
             if (!take(TK_ASSIGN)) error_at("'=' 或函数调用括号");
             a->kind = ASSIGN;
-            a->left = expr(1);
+            a->left = expr();
         }
         expect(';');
     } else error_at("赋值、if、while、return、函数调用或复合语句");
-    --depth;
+    depth--;
     return a;
 }
 
@@ -247,19 +331,55 @@ static int load(const char *path)
     char line[256];
     unsigned ln = 0;
     int ok = 1;
+    int located = 0;
+    int ended = 0;
     while (fgets(line, sizeof line, f)) {
         ++ln;
-        if (n == sizeof ts / sizeof ts[0]) {
-            fprintf(stderr, "Token 数量超过上限 %u\n", (unsigned)n);
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "LEXICAL_ERROR") == 0) {
+            fprintf(stderr, "词法分析未通过，请修正源文件后重新生成 Token\n");
             ok = 0;
             break;
         }
-        if ((!strchr(line, '\n') && !feof(f)) || !parse_record(line, &ts[n])) {
+        char *record = line;
+        unsigned row = ln, col = 0;
+        if (ln == 1) located = line[0] != '<';
+        if (located) {
+            char *space = strchr(line, ' ');
+            char extra;
+            if (space) *space = '\0';
+            if (ended || !space || strspn(line, "0123456789:") != strlen(line) ||
+                sscanf(line, "%u:%u%c", &row, &col, &extra) != 2 || !row || !col) {
+                fprintf(stderr, "Token 文件第 %u 行位置格式错误\n", ln);
+                ok = 0;
+                break;
+            }
+            record = space + 1;
+            if (strcmp(record, "EOF") == 0) {
+                end_token.line = row;
+                end_token.column = col;
+                ended = 1;
+                continue;
+            }
+        }
+        if (token_count == MAX_TOKENS) {
+            fprintf(stderr, "Token 数量超过上限 %u\n", (unsigned)token_count);
+            ok = 0;
+            break;
+        }
+        if (!parse_record(record, &tokens[token_count])) {
             fprintf(stderr, "Token 文件第 %u 行格式错误，要求 < key , value >\n", ln);
             ok = 0;
             break;
         }
-        ts[n++].line = ln;
+        tokens[token_count].line = row;
+        tokens[token_count].column = col;
+        token_count++;
+    }
+    if (!located) end_token.line = ln + 1;
+    if (ok && located && !ended) {
+        fprintf(stderr, "Token 文件缺少 EOF，请重新运行词法分析\n");
+        ok = 0;
     }
     if (ferror(f)) { perror(path); ok = 0; }
     fclose(f);
@@ -269,34 +389,34 @@ static int load(const char *path)
 /* 函数的 left 是形参链表，right 是函数体。 */
 static Ast *parse_program(void)
 {
-    Ast *first = NULL, **tail = &first;
+    AstList functions = {0};
     int has_main = 0;
-    while (cur()) {
+    while (current()) {
         if (!is_type()) error_at("函数返回类型");
-        int type = ts[pos++].key;
-        if (!is(TK_ID) && !is(TK_MAIN)) error_at("函数名");
-        int entry = !strcmp(cur()->text, "main");
+        int type = tokens[pos++].key;
+        if (!is_token(TK_ID) && !is_token(TK_MAIN)) error_at("函数名");
+        int entry = !strcmp(current()->text, "main");
         if (entry && type != TK_INT) error_at("int main()");
-        has_main |= entry;
+        if (entry) has_main = 1;
         Ast *fn = node(FUNCTION);
         fn->type = type;
-        *tail = fn;
-        tail = &fn->next;
+        append(&functions, fn);
         expect('(');
-        Ast **param = &fn->left;
-        if (!entry && !sep(')')) {
+        AstList params = {0};
+        if (!entry && !is_separator(')')) {
             for (;;) {
                 if (!is_type()) error_at("形参类型");
-                *param = declaration(ts[pos++].key);
-                param = &(*param)->next;
-                if (!sep(',')) break;
-                ++pos;
+                int param_type = tokens[pos++].key;
+                append(&params, declaration(param_type));
+                if (!is_separator(',')) break;
+                pos++;
             }
         }
         expect(')');
+        fn->left = params.first;
         fn->right = block();
     }
     if (!has_main) error_at("int main()");
-    return first;
+    return functions.first;
 }
 #endif

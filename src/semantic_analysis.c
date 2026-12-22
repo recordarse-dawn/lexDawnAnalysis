@@ -4,11 +4,13 @@
 static Ast *symbols[20000];
 static int top, base;
 static int show_symbols;
+static int scope_id, next_scope, scope_depth, symbol_id;
 
 static void fail(Ast *a, const char *message)
 {
-    fprintf(stderr, "语义错误（Token 文件第 %u 行，%s）：%s\n",
-            a->token->line, a->token->text, message);
+    fprintf(stderr, "语义错误（");
+    print_location(stderr, a->token);
+    fprintf(stderr, "，%s）：%s\n", a->token->text, message);
     exit(EXIT_FAILURE);
 }
 
@@ -20,17 +22,20 @@ static Ast *lookup(Ast *a)
     return NULL;
 }
 
-static void declare(Ast *a)
+static void declare(Ast *a, const char *kind)
 {
     for (int i = base; i < top; ++i)
         if (!strcmp(symbols[i]->token->text, a->token->text))
             fail(a, "同一作用域内重复定义");
     symbols[top++] = a;
-    if (show_symbols)
-        printf("%5u  %-10s %-8s %s\n", a->token->line,
-               a->kind == FUNCTION ? "function" : "variable",
-               a->type == TK_CHAR ? "char" : a->type == TK_INT ? "int" :
-               a->type == TK_FLOAT ? "float" : "double", a->token->text);
+    if (show_symbols) {
+        printf("%-4d %-12s %-10s %-8s %-6d %-6d ", ++symbol_id,
+               a->token->text, kind, type_name(a->type), scope_id, scope_depth);
+        if (a->token->column)
+            printf("%u:%u\n", a->token->line, a->token->column);
+        else
+            printf("Token#%u\n", a->token->line);
+    }
 }
 
 static int variable(Ast *a)
@@ -112,11 +117,17 @@ static void check(Ast *a);
 static void scope(Ast *params, Ast *body)
 {
     int saved = base;
+    /* 同层的两个兄弟块深度相同，但编号不同。 */
+    int parent = scope_id;
+    scope_id = ++next_scope;
+    scope_depth++;
     base = top;
-    for (; params; params = params->next) declare(params);
+    for (; params; params = params->next) declare(params, "parameter");
     for (Ast *s = body->left; s; s = s->next) check(s);
     top = base;
     base = saved;
+    scope_id = parent;
+    scope_depth--;
 }
 
 static void check(Ast *a)
@@ -124,7 +135,7 @@ static void check(Ast *a)
     switch (a->kind) {
     case BLOCK: scope(NULL, a); break;
     case DECL:
-        declare(a);
+        declare(a, "variable");
         if (a->left) numeric(a->left, 1);
         break;
     case ASSIGN:
@@ -146,15 +157,15 @@ static void check(Ast *a)
     }
 }
 
-int main(int argc, char **argv)
+int main(int argc, char *argv[])
 {
     show_symbols = argc > 1 && !strcmp(argv[1], "--symbols");
-    if (!load(argc > 1 + show_symbols ? argv[1 + show_symbols] : "output.txt"))
+    if (!load(argc > 1 + show_symbols ? argv[1 + show_symbols] : token_path(0)))
         return EXIT_FAILURE;
     Ast *program = parse_program();
-    if (show_symbols) puts("Token  Kind       Type     Name");
+    if (show_symbols) puts("ID   Name         Kind       Type     Scope  Depth  Line:Col");
     /* 先收集签名，允许递归及调用后面定义的函数。 */
-    for (Ast *f = program; f; f = f->next) declare(f);
+    for (Ast *f = program; f; f = f->next) declare(f, "function");
     for (Ast *f = program; f; f = f->next) scope(f->left, f->right);
     puts("语义分析通过");
     return EXIT_SUCCESS;

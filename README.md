@@ -17,24 +17,81 @@ gcc -std=c11 -Wall -Wextra -Wpedantic src/semantic_analysis.c -o build/semantic_
 
 ```powershell
 Set-Location build
-.\lexical_analysis.exe ..\examples\basic.c
-.\syntax_analysis.exe
+.\lexical_analysis.exe ..\examples\scopes.c
+.\syntax_analysis.exe --ast
 .\semantic_analysis.exe --symbols
 Set-Location ..
 ```
 
-将 basic.c 换成 fibonacci.c 可演示递归 Fibonacci。词法程序也支持交互输入路径。后两步默认读当前目录的 output.txt，也可在命令末尾指定其他二元式文件。错误位置按 Token 文件行号计。程序遇到首个错误退出，返回非零状态。
+从项目根目录、`src` 或 `build` 启动时，三个阶段默认共用 `build/output.txt`。修改源程序后先重新运行词法分析。也可在语法或语义命令末尾指定 Token 文件路径。不加展示选项时只报告检查结果。每个程序遇到首个错误就退出，返回非零状态。
 
-## 实现范围
+## 演示与答辩
 
-- lexical_analysis.c 生成每行一个的 `< key , value >`。字符和字符串共用 66 号，语义阶段通过引号区分。支持十进制数和科学计数法，跳过预处理行，不展开宏。
-- parser.h 由两个入口共享。递归下降构建 AST，表达式按优先级结合。支持 int main()、普通数值函数、局部声明、赋值、块、if/else、while、return、函数调用。最多 20000 个 Token，单词最多 127 字节，语法嵌套上限 256。
-- semantic_analysis.c 先登记函数，再按作用域检查声明和引用。形参与函数最外层局部变量同层，内层块可遮蔽外层变量。允许前向调用。AST 的 binding 指向声明，type 保存推导类型。--symbols 按登记顺序显示声明，形参也按变量显示。
-- int、char、float、double 可相互转换。取模只接受整数。内置 printf 要求首参为字符串，暂不核对格式占位符。检查空 return 和返回值类型，不做所有路径返回或未初始化读取分析。表达式树检查上限 512 层。
-- 暂不支持数组、指针、全局变量、for、自增自减和函数原型。
+- `examples/basic.c` 展示局部变量、判断、赋值和字符常量。
+- `examples/fibonacci.c` 展示递归调用、循环和多参数调用。分析器检查程序结构和类型，目前不会执行函数或输出数列。
+- `examples/scopes.c` 展示同名变量。运行上面的命令，先看第 18 行的 AST，再查符号表中三个 a 的位置。
+
+```text
+Then: Assign a  [18:9]
+  Binary +  [18:15]
+    Identifier b  [18:13]
+    Binary *  [18:19]
+      Literal 3  [18:17]
+      Identifier a  [18:21]
+```
+
+缩进表示父子关系。`sum()` 调用 `term()` 读取加号右边的整项，因此乘法在加法的子树中。同层循环每次把已有子树接到新运算符左边，所以 `10-3-2` 解析成 `(10-3)-2`。
+
+`--symbols` 按登记顺序显示声明。ID 是声明序号，Scope 是作用域编号，Depth 是嵌套深度，Line:Col 指向声明中的名字。全局编号为 0，形参和函数最外层变量共用一个作用域。
+
+| 名称 | 类型 | Scope | Depth | 位置 |
+|---|---|---:|---:|---|
+| a | int | 2 | 1 | 8:9 |
+| a | char | 3 | 2 | 10:14 |
+| a | int | 4 | 2 | 14:13 |
+
+内层两个块互为兄弟，退出各自的块后会恢复符号表栈顶。第 18 行使用的是第 8 行的 a。两次查找同名变量时都从栈顶往下找，重复定义只在当前层检查。
+
+## 词法与源码定位
+
+`src/lexical_analysis.c` 逐字符扫描，用起点和终点截取一个单词，直接写入文件。关键字整词匹配，双字符运算符优先。种别码见 `src/token.h`。字符和字符串共用 66 号，按引号区分。
+
+`8:9 < 39 , a >` 表示源码第 8 行第 9 列的标识符 a。行列从 1 开始，UTF-8 BOM 不占列，制表符算一列，CRLF 算一次换行。最后一条 `行:列 EOF` 用于定位末尾缺失的符号。旧版二元式仍可读，但只能显示 Token 文件行号。语法错误指向发现问题的单词，例如漏写分号时通常指向下一条语句的开头。
+
+## 语法规则
+
+`src/parser.h` 由语法和语义两个程序共享。两个程序分别读入 Token 并构建 AST。以下简化文法中，方括号表示可选，花括号表示零次或多次，带引号的是终结符。
+
+```text
+Program     = Function { Function }
+Function    = Type Name "(" [ Type Id { "," Type Id } ] ")" Block
+Type        = "int" | "char" | "float" | "double"
+Block       = "{" { Declaration | Statement } "}"
+Declaration = Type Var { "," Var } ";"
+Var         = Id [ "=" Expr ]
+Statement   = Id "=" Expr ";" | Call ";" | Block | ";"
+            | "if" "(" Expr ")" Statement [ "else" Statement ]
+            | "while" "(" Expr ")" Statement | "return" [ Expr ] ";"
+Call        = Id "(" [ Expr { "," Expr } ] ")"
+Expr        = LogicalAnd { "||" LogicalAnd }
+LogicalAnd  = Equality { "&&" Equality }
+Equality    = Relation { ("==" | "!=") Relation }
+Relation    = Sum { ("<" | "<=" | ">" | ">=") Sum }
+Sum         = Term { ("+" | "-") Term }
+Term        = Factor { ("*" | "/" | "%") Factor }
+Factor      = Id | Literal | Call | "(" Expr ")" | ("+" | "-" | "!") Factor
+```
+
+Name 为普通标识符或保留入口名 main，程序必须包含且只能包含一个 `int main()`。else 匹配最近的未配对 if。空 return 在语法上可读，语义检查会拒绝它。
+
+## 支持范围与限制
+
+- 支持十进制数、科学计数法、字符和字符串、两种注释。跳过预处理行，不展开宏。每个单词最多 127 字节，最多 20000 个 Token。语法嵌套上限 256，语义表达式树检查上限 512。
+- `semantic_analysis.c` 先登记函数再检查函数体，允许递归和前向调用。检查未声明引用、重复定义、参数数量、数值运算及返回值。四种数值类型可相互转换，取模限整数。内置 printf 的首参必须是字符串，暂不核对格式符。未实现未初始化读取和所有路径返回分析。
+- 词法可识别 `for`、`break`、`continue`、`++`、`--`，语法阶段会提示不支持。也不支持数组、指针、结构体、全局变量、函数原型、void、位运算及一般表达式语句。
 
 ## 回归测试
 
-安装 Python 3.10+ 并将 gcc 加入 PATH，在项目根目录运行 `python tests/test_frontend.py`。脚本在临时目录编译并逐阶段检查退出码。可将样例中的 `return b;` 改为 `return missing;` 在副本中演示语法通过、语义报错。
+安装 Python 3.10+ 并将 gcc 加入 PATH，在项目根目录运行 `python tests/test_frontend.py`。脚本在临时目录编译，验证三个阶段的退出码、行列号、AST 结构、作用域和文件路径。
 
-本次使用 AI 辅助检查词法边界、改造递归下降分析器、实现基础语义检查及编写测试。实验报告需根据实际分工补充成员贡献和人工验证过程。
+AI 辅助工作包括词法与语法重构、语义分析、源码定位、展示功能和测试。两人各自完成的设计、修改和验证请按实际工作记录填写。
