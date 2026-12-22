@@ -224,6 +224,11 @@ struct node *next(struct node *p)
             goto save_token;
         }
 
+        if (isalpha((unsigned char)*src) || *src == '_' || *src == '.') {
+            fprintf(stderr, "词法错误：第%d行数值常量格式错误或后缀不受支持\n", line);
+            lexical_error = 1;
+            goto save_token;
+        }
         key = 40;
         type = is_float ? FloatLit : Num;
         token = 1;
@@ -446,10 +451,8 @@ void program(struct node *p, FILE *fd2)
         p = p->next;
     }
 
-    if (lexical_error)
-        printf("\n词法分析未通过，请检查错误信息。\n");
-    else
-        printf("\n数据已写入 output.txt\n");
+    /* 防止错误前的完整程序前缀被下一阶段误判为成功。 */
+    if (lexical_error) fputs("LEXICAL_ERROR\n", fd2);
 }
 
 /* 动态读取整个源文件，不再限制为固定的 10240 字节。 */
@@ -494,7 +497,7 @@ int read_source_file(FILE *fp, char **buffer_out)
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     FILE *fd1 = NULL;
     FILE *fd2 = NULL;
@@ -502,12 +505,17 @@ int main(void)
     struct node *head = NULL;
     int result = EXIT_FAILURE;
 
-    printf("词法分析器(chan)\n请输入源语言文件路径： ");
-    if (fgets(path, sizeof(path), stdin) == NULL) {
-        fprintf(stderr, "Error: 未读取到文件路径。\n");
-        return EXIT_FAILURE;
+    if (argc > 1) {
+        if (strlen(argv[1]) >= sizeof path) return EXIT_FAILURE;
+        strcpy(path, argv[1]);
+    } else {
+        printf("词法分析器(chan)\n请输入源语言文件路径： ");
+        if (fgets(path, sizeof(path), stdin) == NULL) {
+            fprintf(stderr, "Error: 未读取到文件路径。\n");
+            return EXIT_FAILURE;
+        }
+        path[strcspn(path, "\r\n")] = '\0';
     }
-    path[strcspn(path, "\r\n")] = '\0';
 
     if (path[0] == '\0') {
         fprintf(stderr, "Error: 文件路径不能为空。\n");
@@ -527,6 +535,7 @@ int main(void)
     fclose(fd1);
     fd1 = NULL;
     src = source_buffer;
+    if (strncmp(src, "\xEF\xBB\xBF", 3) == 0) src += 3;
 
     fd2 = fopen("output.txt", "w");
     if (fd2 == NULL) {
@@ -554,6 +563,7 @@ int main(void)
         lexical_error = 1;
     }
 
+    puts(lexical_error ? "词法分析未通过" : "词法分析通过，已写入 output.txt");
     result = lexical_error ? EXIT_FAILURE : EXIT_SUCCESS;
 
 cleanup:
